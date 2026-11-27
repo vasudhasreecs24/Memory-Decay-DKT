@@ -1,0 +1,22 @@
+
+# Python virtual environment
+dkt_env/
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Dataset files
+data/*.csv
+
+# Model checkpoints
+results/*.pth
+
+# VS Code local settings
+.vscode/
+
+# Operating system files
+.DS_Store
+Thumbs.db
