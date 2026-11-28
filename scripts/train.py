@@ -15,7 +15,7 @@ from models.dkt import DKT
 
 
 # Configuration
-NUM_EPOCHS = 50
+NUM_EPOCHS = 2
 LEARNING_RATE = 0.0005
 WEIGHT_DECAY = 0.0001
 PATIENCE = 5
