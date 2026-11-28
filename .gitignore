@@ -1,4 +1,3 @@
-
 # Python virtual environment
 dkt_env/
 .venv/
@@ -12,7 +11,13 @@ __pycache__/
 data/*.csv
 
 # Model checkpoints
-results/*.pth
+results/**/*.pth
+results/**/*.pt
+
+# Student-level predictions and parameters
+results/**/predictions_*.csv
+results/**/student_history_parameters.csv
+results/**/student_parameter_summary.csv
 
 # VS Code local settings
 .vscode/
