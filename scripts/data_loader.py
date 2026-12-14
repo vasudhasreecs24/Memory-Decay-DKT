@@ -1,218 +1,130 @@
 
 import os
-import numpy as np
+import re
 import pandas as pd
-from sklearn.model_selection import train_test_split
 
+NUM_SKILLS = 196
 
 REQUIRED_COLUMNS = [
     "student_id",
-    "skill_id",
-    "correctness",
-    "timestamp",
-    "time_gap"
+    "skill_ids",
+    "correct",
+    "timestamps",
+    "question_ids",
+    "split"
 ]
 
 
-def create_synthetic_data(
-    num_students=100,
-    num_skills=20,
-    min_interactions=20,
-    max_interactions=50
-):
-    records = []
-
-    for student_id in range(num_students):
-        count = np.random.randint(
-            min_interactions,
-            max_interactions + 1
-        )
-
-        timestamp = pd.Timestamp("2026-01-01")
-
-        for _ in range(count):
-            skill_id = np.random.randint(0, num_skills)
-            correctness = np.random.randint(0, 2)
-            time_gap = np.random.randint(1, 120)
-
-            timestamp += pd.Timedelta(minutes=time_gap)
-
-            records.append({
-                "student_id": student_id,
-                "skill_id": skill_id,
-                "correctness": correctness,
-                "timestamp": timestamp,
-                "time_gap": time_gap
-            })
-
-    return pd.DataFrame(records)
+def parse_sequence(value):
+    return [int(x) for x in re.findall(r'-?\d+', str(value))]
 
 
-def validate_data(data, split_name="dataset"):
+def parse_timestamps(value):
+    dates = re.findall(
+        r'\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}',
+        str(value)
+    )
+    return pd.to_datetime(
+        dates,
+        format="%Y-%m-%d %H:%M:%S"
+    )
+
+
+def load_one_file(path, split_name):
+    df = pd.read_csv(path)
 
     missing = [
         col for col in REQUIRED_COLUMNS
-        if col not in data.columns
+        if col not in df.columns
     ]
 
     if missing:
-        raise ValueError(
-            f"{split_name} is missing columns: {missing}"
-        )
+        raise ValueError(f"{split_name} missing columns: {missing}")
 
-    data = data.copy()
+    sequences = []
 
-    data["timestamp"] = pd.to_datetime(
-        data["timestamp"], errors="coerce"
-    )
+    for _, row in df.iterrows():
+        skills = parse_sequence(row["skill_ids"])
+        answers = parse_sequence(row["correct"])
+        timestamps = parse_timestamps(row["timestamps"])
+        questions = parse_sequence(row["question_ids"])
 
-    if data["timestamp"].isna().any():
-        raise ValueError(
-            f"{split_name} contains invalid timestamps."
-        )
+        if not (
+            len(skills) == len(answers)
+            == len(timestamps) == len(questions)
+        ):
+            raise ValueError(
+                f"Sequence mismatch for student {row['student_id']}"
+            )
 
-    data["skill_id"] = pd.to_numeric(
-        data["skill_id"], errors="raise"
-    ).astype(int)
+        if not all(0 <= skill < NUM_SKILLS for skill in skills):
+            raise ValueError("Skill ID outside range 0–195")
 
-    data["correctness"] = pd.to_numeric(
-        data["correctness"], errors="raise"
-    ).astype(int)
+        if not all(answer in (0, 1) for answer in answers):
+            raise ValueError("Correctness must be 0 or 1")
 
-    if not data["correctness"].isin([0, 1]).all():
-        raise ValueError(
-            "Correctness must contain only 0 or 1."
-        )
+        # Sort all interaction features by timestamp together
+        order = timestamps.argsort()
 
-    if (data["skill_id"] < 0).any():
-        raise ValueError("Skill IDs cannot be negative.")
+        skills = [skills[i] for i in order]
+        answers = [answers[i] for i in order]
+        questions = [questions[i] for i in order]
+        timestamps = timestamps[order]
 
-    data = data.sort_values(
-        ["student_id", "timestamp"]
-    ).reset_index(drop=True)
+        # Previous-interaction gaps in minutes
+        time_gaps = [0.0]
 
-    return data
+        for i in range(1, len(timestamps)):
+            gap = (
+                timestamps[i] - timestamps[i - 1]
+            ).total_seconds() / 60
 
+            time_gaps.append(gap)
 
-def split_by_student(data):
+        sequences.append({
+            "student_id": row["student_id"],
+            "skills": skills,
+            "correct": answers,
+            "timestamps": list(timestamps),
+            "question_ids": questions,
+            "time_gaps": time_gaps
+        })
 
-    students = data["student_id"].unique()
-
-    train_students, remaining_students = train_test_split(
-        students,
-        test_size=0.30,
-        random_state=42
-    )
-
-    validation_students, test_students = train_test_split(
-        remaining_students,
-        test_size=0.50,
-        random_state=42
-    )
-
-    train_data = data[
-        data["student_id"].isin(train_students)
-    ]
-
-    validation_data = data[
-        data["student_id"].isin(validation_students)
-    ]
-
-    test_data = data[
-        data["student_id"].isin(test_students)
-    ]
-
-    return train_data, validation_data, test_data
+    return sequences
 
 
 def load_splits(data_dir="data"):
+    paths = {
+        "train": os.path.join(data_dir, "train.csv"),
+        "validation": os.path.join(data_dir, "validation.csv"),
+        "test": os.path.join(data_dir, "test.csv")
+    }
 
-    train_path = os.path.join(data_dir, "train.csv")
-    val_path = os.path.join(data_dir, "validation.csv")
-    test_path = os.path.join(data_dir, "test.csv")
-
-    # Use Member 1's files when all three are available
-    if all(os.path.exists(path) for path in [
-        train_path, val_path, test_path
-    ]):
-
-        print("Loading processed dataset files...")
-
-        train_data = validate_data(
-            pd.read_csv(train_path), "train.csv"
-        )
-
-        validation_data = validate_data(
-            pd.read_csv(val_path), "validation.csv"
-        )
-
-        test_data = validate_data(
-            pd.read_csv(test_path), "test.csv"
-        )
-
-    else:
-        print("Processed files not found.")
-        print("Creating synthetic data for pipeline testing...")
-
-        data = create_synthetic_data()
-
-        data = validate_data(data)
-
-        train_data, validation_data, test_data = (
-            split_by_student(data)
-        )
-
-        os.makedirs(data_dir, exist_ok=True)
-
-        train_data.to_csv(
-            train_path, index=False
-        )
-
-        validation_data.to_csv(
-            val_path, index=False
-        )
-
-        test_data.to_csv(
-            test_path, index=False
-        )
-
-    # Check that all splits use the same skill ID range
-    all_skills = set(train_data["skill_id"].unique())
-
-    for name, split in [
-        ("validation", validation_data),
-        ("test", test_data)
-    ]:
-        unknown_skills = (
-            set(split["skill_id"].unique()) - all_skills
-        )
-
-        if unknown_skills:
-            raise ValueError(
-                f"{name} contains skill IDs not found in training: "
-                f"{unknown_skills}"
+    for name, path in paths.items():
+        if not os.path.exists(path):
+            raise FileNotFoundError(
+                f"Missing {name} dataset: {path}"
             )
 
-    num_skills = int(train_data["skill_id"].max()) + 1
+    print("Loading full 196-skill dataset...")
 
-    print("\nDataset split summary:")
-    print("Training interactions:", len(train_data))
-    print("Validation interactions:", len(validation_data))
-    print("Test interactions:", len(test_data))
-    print("Number of skills:", num_skills)
+    train_data = load_one_file(paths["train"], "train")
+    validation_data = load_one_file(paths["validation"], "validation")
+    test_data = load_one_file(paths["test"], "test")
 
-    return (
-        train_data,
-        validation_data,
-        test_data,
-        num_skills
-    )
+    print("\nDataset summary:")
+    print("Training students:", len(train_data))
+    print("Validation students:", len(validation_data))
+    print("Test students:", len(test_data))
+    print("Number of skills:", NUM_SKILLS)
+
+    return train_data, validation_data, test_data, NUM_SKILLS
 
 
 if __name__ == "__main__":
-
-    train_data, validation_data, test_data, num_skills = (
-        load_splits()
-    )
+    train, validation, test, num_skills = load_splits()
 
     print("\nData loader test successful!")
+    print("First student:", train[0]["student_id"])
+    print("First five skills:", train[0]["skills"][:5])
+    print("First five answers:", train[0]["correct"][:5])

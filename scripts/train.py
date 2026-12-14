@@ -1,4 +1,4 @@
-
+import gc
 import os
 import sys
 from pathlib import Path
@@ -6,60 +6,105 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader, Dataset
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from data_loader import load_splits
 from models.dkt import DKT
 
 
 # Configuration
-NUM_EPOCHS = 2
-LEARNING_RATE = 0.0005
+NUM_EPOCHS = 20
+BATCH_SIZE = 1
+LEARNING_RATE = 0.0003
 WEIGHT_DECAY = 0.0001
 PATIENCE = 5
 EMBEDDING_DIM = 64
-HIDDEN_DIM = 128
+HIDDEN_DIM = 64
 
 DEVICE = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
+torch.set_num_threads(1)
+torch.backends.mkldnn.enabled = False
+
+class DKTSequenceDataset(Dataset):
+    def __init__(self, sequences, num_skills):
+        self.samples = []
+
+        for sequence in sequences:
+            skills = sequence["skills"]
+            answers = sequence["correct"]
+            gaps = sequence["time_gaps"]
+
+            interactions = [
+                skill + answer * num_skills
+                for skill, answer in zip(skills, answers)
+            ]
+
+            if len(interactions) < 2:
+                continue
+
+            self.samples.append({
+                "inputs": torch.tensor(
+                    interactions[:-1], dtype=torch.long
+                ),
+                "target_skills": torch.tensor(
+                    skills[1:], dtype=torch.long
+                ),
+                "target_answers": torch.tensor(
+                    answers[1:], dtype=torch.float32
+                ),
+                "time_gaps": torch.tensor(
+                    gaps[1:], dtype=torch.float32
+                )
+            })
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        return self.samples[index]
 
 
-def prepare_sequences(data, num_skills):
+def collate_sequences(batch):
+    inputs = pad_sequence(
+        [item["inputs"] for item in batch],
+        batch_first=True,
+        padding_value=0
+    )
 
-    sequences = []
+    target_skills = pad_sequence(
+        [item["target_skills"] for item in batch],
+        batch_first=True,
+        padding_value=0
+    )
 
-    for student_id, group in data.groupby("student_id"):
+    target_answers = pad_sequence(
+        [item["target_answers"] for item in batch],
+        batch_first=True,
+        padding_value=0
+    )
 
-        group = group.sort_values("timestamp")
+    time_gaps = pad_sequence(
+        [item["time_gaps"] for item in batch],
+        batch_first=True,
+        padding_value=0
+    )
 
-        skills = group["skill_id"].tolist()
-        answers = group["correctness"].tolist()
-        time_gaps = group["time_gap"].tolist()
+    lengths = torch.tensor(
+        [len(item["inputs"]) for item in batch],
+        dtype=torch.long
+    )
 
-        interactions = [
-            skill + answer * num_skills
-            for skill, answer in zip(skills, answers)
-        ]
-
-        if len(interactions) < 2:
-            continue
-
-        sequences.append({
-            "interactions": interactions[:-1],
-            "next_skills": skills[1:],
-            "next_answers": answers[1:],
-            "time_gaps": time_gaps[1:],
-            "student_id": student_id
-        })
-
-    return sequences
+    return inputs, target_skills, target_answers, time_gaps, lengths
 
 
-def run_epoch(model, sequences, criterion, optimizer=None):
-
+def run_epoch(model, loader, criterion, optimizer=None):
     training = optimizer is not None
 
     if training:
@@ -68,74 +113,91 @@ def run_epoch(model, sequences, criterion, optimizer=None):
         model.eval()
 
     total_loss = 0.0
-    total_sequences = 0
+    total_valid = 0
 
-    for sequence in sequences:
+    for inputs, target_skills, target_answers, time_gaps, lengths in loader:
 
-        x = torch.tensor(
-            sequence["interactions"],
-            dtype=torch.long
-        ).unsqueeze(0).to(DEVICE)
-
-        target_skills = torch.tensor(
-            sequence["next_skills"],
-            dtype=torch.long
-        ).to(DEVICE)
-
-        targets = torch.tensor(
-            sequence["next_answers"],
-            dtype=torch.float32
-        ).to(DEVICE)
+        inputs = inputs.to(DEVICE)
+        target_skills = target_skills.to(DEVICE)
+        target_answers = target_answers.to(DEVICE)
+        lengths = lengths.to(DEVICE)
 
         if training:
             optimizer.zero_grad()
 
         with torch.set_grad_enabled(training):
-            logits = model(
-    x,
-    skill_ids=target_skills,
-    time_gaps=sequence["time_gaps"],
-    student_ids=sequence["student_id"]
-).squeeze(0)
+
+            logits = model(inputs)
 
             selected_logits = logits.gather(
-                1,
-                target_skills.unsqueeze(1)
-            ).squeeze(1)
+                2,
+                target_skills.unsqueeze(-1)
+            ).squeeze(-1)
 
-            loss = criterion(
+            positions = torch.arange(
+                inputs.size(1), device=DEVICE
+            ).unsqueeze(0)
+
+            mask = positions < lengths.unsqueeze(1)
+
+            loss_values = criterion(
                 selected_logits,
-                targets
+                target_answers
             )
+
+            loss = loss_values[mask].mean()
 
             if training:
                 loss.backward()
+
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), max_norm=5.0
+                )
+
                 optimizer.step()
 
-        total_loss += loss.item()
-        total_sequences += 1
+        valid_count = mask.sum().item()
 
-    return total_loss / max(total_sequences, 1)
+        total_loss += loss.item() * valid_count
+        total_valid += valid_count
+
+    return total_loss / max(total_valid, 1)
 
 
 def train_model():
 
     os.makedirs("results", exist_ok=True)
 
-    # Load separate datasets
-    (
-        train_data,
-        validation_data,
-        test_data,
-        num_skills
-    ) = load_splits()
-
-    train_sequences = prepare_sequences(
-        train_data, num_skills
+    train_sequences, validation_sequences, test_sequences, num_skills = (
+        load_splits()
     )
 
-    validation_sequences = prepare_sequences(
-        validation_data, num_skills
+    train_dataset = DKTSequenceDataset(
+        train_sequences, num_skills
+    )
+
+    validation_dataset = DKTSequenceDataset(
+        validation_sequences, num_skills
+    )
+    # Release original data after converting it into PyTorch datasets
+    del train_sequences
+    del validation_sequences
+    del test_sequences
+
+    gc.collect()
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        collate_fn=collate_sequences
+    )
+
+    validation_loader = DataLoader(
+        validation_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        collate_fn=collate_sequences
     )
 
     model = DKT(
@@ -145,31 +207,35 @@ def train_model():
     ).to(DEVICE)
 
     optimizer = optim.Adam(
-    model.parameters(),
-    lr=LEARNING_RATE,
-    weight_decay=WEIGHT_DECAY
-)
+        model.parameters(),
+        lr=LEARNING_RATE,
+        weight_decay=WEIGHT_DECAY
+    )
 
-    criterion = nn.BCEWithLogitsLoss()
+    criterion = nn.BCEWithLogitsLoss(reduction="none")
 
     best_validation_loss = float("inf")
     epochs_without_improvement = 0
 
     print("\nTraining started...")
     print("Device:", DEVICE)
+    print("Number of skills:", num_skills)
+    print("Training sequences:", len(train_dataset))
+    print("Validation sequences:", len(validation_dataset))
+    print("Batch size:", BATCH_SIZE)
 
     for epoch in range(NUM_EPOCHS):
 
         train_loss = run_epoch(
             model,
-            train_sequences,
+            train_loader,
             criterion,
             optimizer
         )
 
         validation_loss = run_epoch(
             model,
-            validation_sequences,
+            validation_loader,
             criterion
         )
 
@@ -179,30 +245,33 @@ def train_model():
             f"Validation Loss: {validation_loss:.4f}"
         )
 
-        # Save the best model based on validation loss
         if validation_loss < best_validation_loss:
             best_validation_loss = validation_loss
             epochs_without_improvement = 0
+
             torch.save(
-                    {
-                        "model_state_dict": model.state_dict(),
-                        "num_skills": num_skills,
-                        "embedding_dim": EMBEDDING_DIM,
-                        "hidden_dim": HIDDEN_DIM,
-                        "best_validation_loss": best_validation_loss
-                    },
-                    "results/dkt_model.pth")
+                {
+                    "model_state_dict": model.state_dict(),
+                    "num_skills": num_skills,
+                    "embedding_dim": EMBEDDING_DIM,
+                    "hidden_dim": HIDDEN_DIM,
+                    "best_validation_loss": best_validation_loss
+                },
+                "results/dkt_model.pth"
+            )
+
+            print("Best model saved.")
+
         else:
             epochs_without_improvement += 1
+
         if epochs_without_improvement >= PATIENCE:
             print("Early stopping triggered.")
             break
-            
-            
 
     print("\nTraining completed!")
     print("Best validation loss:", best_validation_loss)
-    print("Best model saved in results/dkt_model.pth")
+    print("Model saved at results/dkt_model.pth")
 
 
 if __name__ == "__main__":
