@@ -1,0 +1,20 @@
+How AKT works
+AKT has four parts: a question encoder, a knowledge encoder, an attention-based knowledge retriever, and a feed-forward prediction network. The question encoder builds a contextual representation of each question from the questions the learner practised before. The knowledge encoder does the same for the knowledge gained from past responses. The retriever then uses attention to pull out the past knowledge that is relevant to the current question. The prediction network uses that to estimate whether the learner answers correctly.
+
+
+
+Rasch embeddings
+AKT uses the Rasch model to regularize the concept and question embeddings. This captures differences between questions on the same concept without adding many parameters. In your akt.py, this appears as a one-dimensional per-question difficulty embedding (difficult_param) added to the concept embedding. The question-specific variation (q_embed_diff) is multiplied by it.
+
+Monotonic attention (the forgetting part)
+AKT's attention weights are computed using exponential decay and a context-aware relative distance measure, in addition to the similarity between questions. The Knowledge-Based Systems paper that your study follows writes this as a learnable decay rate θ applied through exp(−θ·distance) to the scaled dot-product attention . Distant interactions are down-weighted, and a larger θ means faster forgetting.
+
+In your code, gamma is a learned parameter per attention head. The rate is passed through a softplus so it is never negative. The step-distance version uses the position gap. The --use_time 1 version replaces it with the log of the elapsed-time gap.
+
+
+Variant	Where the change enters
+No decay	The rate is fixed at zero (FIXED_RATE), so every past step counts equally .
+Step or time decay	One learned rate per head, with distance in steps or in elapsed time.
+Skill-specific	An extra per-skill rate (skill_rate) scales the time distance .
+Student-conditioned	A small network (stu_head) computes the rate from the student's
+
